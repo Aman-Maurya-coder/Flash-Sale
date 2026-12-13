@@ -27,33 +27,39 @@ app.get("/health", async (req, res) => {
 })
 
 app.post("/purchase", async (req, res) => {
+    const client = await pool.connect();
+    const {user, item} = req.body; 
     try {
-        
-        const {user, item} = req.body; 
-    
-        const item_info = await pool.query("SELECT id, quantity FROM items WHERE item = $1", [item]);
+        await client.query("BEGIN");
+        const item_info = await client.query("SELECT id, quantity FROM items WHERE item = $1 FOR UPDATE", [item]);
         // console.log(item_info);
         if(item_info.rowCount == 0){
             res.status(409).send({"message": "item not in list"});
+            await client.query("ROLLBACK");
             return 
         }
         if(item_info.rows[0].quantity <= 0){
             res.status(409).send({"message":"No items left"});
+            await client.query("ROLLBACK");
             return 
         }
     
-        const item_update = await pool.query("UPDATE items SET quantity = quantity - 1 WHERE item = $1", [item]);
+        const item_update = await client.query("UPDATE items SET quantity = quantity - 1 WHERE item = $1", [item]);
         if(!item_update){
             res.status(409).send({"message":"something went wrong"});
-            const purchase = await pool.query("INSERT INTO orders(user_id, status) VALUES($1, 'failed')", [user])
+            const purchase = await client.query("INSERT INTO orders(user_id, status) VALUES($1, 'failed')", [user])
             return;
         }
-        const purchase = await pool.query("INSERT INTO orders (user_id, item_id, status) VALUES($1, $2, 'confirmed')", [user, item_info.rows[0].id])
+        const purchase = await client.query("INSERT INTO orders (user_id, item_id, status) VALUES($1, $2, 'confirmed')", [user, item_info.rows[0].id])
+        await client.query("COMMIT");
         res.status(201).send({"message":"Purchase succesful"});
     } catch (error) {
-        res.status(501).send({"message":"something went wrong"});
+        await client.query("ROLLBACK");
+        res.status(500).send({"message":"something went wrong"});
         console.error(error);
         return;
+    } finally {
+        client.release();
     }
 })
 
