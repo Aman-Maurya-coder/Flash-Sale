@@ -45,11 +45,6 @@ app.post("/purchase", async (req, res) => {
         }
     
         const item_update = await client.query("UPDATE items SET quantity = quantity - 1 WHERE item = $1", [item]);
-        if(!item_update){
-            res.status(409).send({"message":"something went wrong"});
-            const purchase = await client.query("INSERT INTO orders(user_id, status) VALUES($1, 'failed')", [user])
-            return;
-        }
         const purchase = await client.query("INSERT INTO orders (user_id, item_id, status) VALUES($1, $2, 'confirmed')", [user, item_info.rows[0].id])
         await client.query("COMMIT");
         res.status(201).send({"message":"Purchase succesful"});
