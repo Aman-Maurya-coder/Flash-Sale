@@ -1,0 +1,30 @@
+{
+  "name": "flash-sale",
+  "version": "1.0.0",
+  "description": "",
+  "homepage": "https://github.com/Aman-Maurya-coder/Flash-Sale#readme",
+  "bugs": {
+    "url": "https://github.com/Aman-Maurya-coder/Flash-Sale/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aman-Maurya-coder/Flash-Sale.git"
+  },
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "dev": "node --env-file=.env index.js"
+  },
+  "dependencies": {
+    "@types/pg": "^8.23.1",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
