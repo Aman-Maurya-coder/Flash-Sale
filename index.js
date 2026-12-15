@@ -1,6 +1,7 @@
 import express from "express"
 import { Pool } from "pg";
 import { rateLimiter } from "./middleware/rateLimiter.js"
+import { DECREMENT_STOCK_LUA, valkey } from "./valkey.js";
 
 const PORT = 3000;
 
@@ -33,13 +34,24 @@ app.post("/purchase", rateLimiter, async (req, res) => {
     if(!idempotency_key){
         res.status(400).send({"message": "Bad Request"});
     }
-    const client = await pool.connect();
     const {user, item} = req.body;
+
+    const stockKey = `stock:${item}`;
+    const result = await valkey.eval(DECREMENT_STOCK_LUA, 1, stockKey);
+    if(result === -1){
+        return res.status(404).send({"message": "Item not found"});
+    } 
+    if (result === 0){
+        return res.status(409).send({"message": "Out of Stock"});
+    }
+    let client;
     try {
+        client = await pool.connect();
         await client.query("BEGIN");
         const idempotency_check = await client.query("SELECT * FROM orders where idempotency_key = $1", [idempotency_key]);
         if(idempotency_check.rowCount != 0){
             await client.query("ROLLBACK");
+            await valkey.incr(stockKey);
             res.status(200).send({"message": "Purchase successful"});
             return;
         }
@@ -61,7 +73,8 @@ app.post("/purchase", rateLimiter, async (req, res) => {
         await client.query("COMMIT");
         res.status(201).send({"message":"Purchase succesful"});
     } catch (error) {
-        await client.query("ROLLBACK");
+        if(client) await client.query("ROLLBACK");
+        await valkey.incr(stockKey);
         if (error.code === "23505"){
             const order = await client.query("SELECT * FROM orders where idempotency_key = $1", [idempotency_key]);
             if(order.rowCount != 0){
@@ -73,7 +86,7 @@ app.post("/purchase", rateLimiter, async (req, res) => {
         console.error(error);
         return;
     } finally {
-        client.release();
+        if(client) client.release();
     }
 })
 

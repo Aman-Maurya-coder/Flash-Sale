@@ -28,7 +28,7 @@ async function buyItem(userId){
 async function main(){
     const results = [];
     for(let i = 0; i < 10; i++){
-        results.push(buyItem(1));
+        results.push(buyItem(i));
     }
 
     const statuses = await Promise.all(results);

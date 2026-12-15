@@ -39,3 +39,43 @@
 **Observations:**
 * **Throughput Collapse:** Doubling load from 500 to 1,000 caused successful orders (`201`) to drop from **197** down to **62** (goodput collapsed from ~60 orders/s to ~16.7 orders/s) due to hot-row lock contention and `pg.Pool` queueing.
 * **Ghost Orders:** Even though the 1,000-request test reported only `62` HTTP `201` responses and `938` client timeouts, `SELECT COUNT(*) FROM orders WHERE status = 'confirmed'` returned **500 rows**. Client-side aborts did not cancel in-flight Express/Postgres transactions, proving why idempotency keys and offloading hot-row contention to Redis are required.
+---
+
+## 2. Valkey Rate Limiter + Atomic Lua Inventory Gate
+
+**Architecture:** Node.js + Express + Dockerized Valkey (`ioredis`) + Dockerized PostgreSQL (`pg.Pool`, `max: 10`).  
+**Concurrency Control:** Fixed-window rate limiter in Valkey + atomic Lua script (`DECREMENT_STOCK_LUA`) gating inventory in memory before hitting PostgreSQL, with compensating `INCR` on DB failure or duplicate `Idempotency-Key`.
+
+---
+
+### Test A: Low Stock, No Timeouts (Valkey Absorbing Excess Traffic)
+* **Stock (`quantity`):** 5 (synced in both Valkey and Postgres)
+* **Users:** Unique `user_id` per request (`1..N`)
+
+| Concurrency | Wall Clock (ms) | Throughput (req/s) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Status Codes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **500** | 1110.92 | 450.08 | 982.19 | 1116.14 | 1117.78 | 1117.88 | `201`: 5, `409`: 494, `500`: 1* |
+| **1000** | 2541.12 | 393.53 | 2434.59 | 2541.42 | 2542.46 | 2542.90 | `201`: 5, `409`: 995 |
+
+*\*The single `500` in the 500-req run was a `23503` FK error (`user_id = 0`) that verified the compensating `valkey.incr` refunded the reserved unit so all 5 valid orders still succeeded.*
+
+**vs. Postgres-Only Baseline (`quantity = 5`):**
+* **500 reqs:** Wall clock dropped **2704 ms → 1111 ms** (**2.43x faster**); throughput jumped **184.88 → 450.08 req/s** (**+143%**).
+* **1000 reqs:** Wall clock dropped **5435 ms → 2541 ms** (**2.14x faster**); throughput jumped **183.98 → 393.53 req/s** (**+114%**).
+
+---
+
+### Test B: High Stock, Realistic Timeouts (Synchronous Write Bottleneck)
+* **Stock (`quantity`):** 500 (synced in both Valkey and Postgres)
+* **`pg.Pool` `connectionTimeoutMillis`:** `2000` ms
+* **Client `fetch` timeout:** `3000` ms (`AbortSignal.timeout(3000)`)
+
+| Concurrency | Wall Clock (ms) | Throughput (req/s) | Goodput (`201`/s) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Status Codes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **500** | 3158.42 | 158.31 | ~77.57 | 2776.26 | 3142.41 | 3151.53 | 3158.40 | `201`: 245, `500`: 81, `ERR`: 174 |
+| **1000** | 3491.57 | 286.40 | ~36.09 | 3238.66 | 3464.79 | 3483.19 | 3491.34 | `201`: 126, `409`: 40, `ERR`: 834 |
+
+**Observations:**
+* **Goodput Doubled Under Stress:** On the 1,000-request stress test, successful `201` orders doubled from **62 → 126** (~16.7 → ~36.1 orders/s) because Valkey rejected excess traffic in memory.
+* **Remaining Bottleneck:** The 500 *winning* requests that pass the Lua script still execute synchronous Postgres transactions against the same hot row, exhausting the 10-connection `pg.Pool` and triggering `2000 ms` pool timeouts (`81` HTTP `500`s) and `3000 ms` client aborts.
+* **Next Optimization:** Decouple stock reservation from DB persistence using a write-back queue (Valkey Streams/Lists + background worker) returning `202 Accepted`.

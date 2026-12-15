@@ -25,7 +25,7 @@ async function buyItems(user){
         const data = await response.json();
     
         // console.log(data);
-        return {"status": response.status, "duration":end - start };
+        return {"status": response.status, "duration":end - start, "message": data.message };
     } catch (error) {
         // console.error(error);
         return { status: "ERR", duration: performance.now() - start }
@@ -36,7 +36,7 @@ async function buyItems(user){
 async function main(){
     const requests = []
     for(let i = 0; i < TOTAL_REQUESTS; i++){
-        requests.push(buyItems(1));
+        requests.push(buyItems(i+1));
     }
 
     const totalTimeStart = performance.now();
@@ -68,8 +68,9 @@ async function main(){
 
     const statuses = {}
 
-    for(let result of results.map((a) => a.status)){
-        statuses[result] = statuses[result] + 1 || 1;
+    for(let a of results){
+        const key = `${a.status}: ${a.message}`;
+        statuses[key] = (statuses[key] || 0) + 1;
     }
 
     console.log("Total wall clock time: ", total_wall_clock_time.toFixed(2))
