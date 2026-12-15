@@ -6,6 +6,7 @@ const PORT = 3000;
 const app = express()
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
+    connectionTimeoutMillis: 2000,
 });
 
 pool.on("error", (err) => console.error(err));
