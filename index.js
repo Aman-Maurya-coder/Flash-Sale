@@ -27,29 +27,46 @@ app.get("/health", async (req, res) => {
 })
 
 app.post("/purchase", async (req, res) => {
+    const idempotency_key = req.headers["idempotency-key"];
+    if(!idempotency_key){
+        res.status(400).send({"message": "Bad Request"});
+    }
     const client = await pool.connect();
-    const {user, item} = req.body; 
+    const {user, item} = req.body;
     try {
         await client.query("BEGIN");
+        const idempotency_check = await client.query("SELECT * FROM orders where idempotency_key = $1", [idempotency_key]);
+        if(idempotency_check.rowCount != 0){
+            await client.query("ROLLBACK");
+            res.status(200).send({"message": "Purchase successful"});
+            return;
+        }
         const item_info = await client.query("SELECT id, quantity FROM items WHERE item = $1 FOR UPDATE", [item]);
         // console.log(item_info);
         if(item_info.rowCount == 0){
-            res.status(409).send({"message": "item not in list"});
             await client.query("ROLLBACK");
+            res.status(409).send({"message": "item not in list"});
             return 
         }
         if(item_info.rows[0].quantity <= 0){
-            res.status(409).send({"message":"No items left"});
             await client.query("ROLLBACK");
+            res.status(409).send({"message":"No items left"});
             return 
         }
     
         const item_update = await client.query("UPDATE items SET quantity = quantity - 1 WHERE item = $1", [item]);
-        const purchase = await client.query("INSERT INTO orders (user_id, item_id, status) VALUES($1, $2, 'confirmed')", [user, item_info.rows[0].id])
+        const purchase = await client.query("INSERT INTO orders (user_id, item_id, status, idempotency_key) VALUES($1, $2, 'confirmed', $3)", [user, item_info.rows[0].id, idempotency_key])
         await client.query("COMMIT");
         res.status(201).send({"message":"Purchase succesful"});
     } catch (error) {
         await client.query("ROLLBACK");
+        if (error.code === "23505"){
+            const order = await client.query("SELECT * FROM orders where idempotency_key = $1", [idempotency_key]);
+            if(order.rowCount != 0){
+                res.status(200).send({"message": "Purchase successfull"});
+                return;
+            }
+        }
         res.status(500).send({"message":"something went wrong"});
         console.error(error);
         return;

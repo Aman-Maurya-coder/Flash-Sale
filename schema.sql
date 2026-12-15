@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS orders(
     user_id int not null, 
     item_id int not null,
     status varchar(60) default 'pending' CHECK (status IN ('pending', 'confirmed', 'failed')),
+    idempotency_key varchar(60) not null unique,
     
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(id),

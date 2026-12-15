@@ -1,14 +1,18 @@
+import crypto from "crypto";
+
 async function buyItem(userId){
     const url = "http://localhost:3000/purchase"
     const payload = {
         "user": userId,
         "item": "cup"
     }
+    const idempotencyKey = crypto.randomUUID();
     try {
         const response = await fetch(url, {
             method: "POST",
             headers: {
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                "idempotency-key": idempotencyKey
             },
             body: JSON.stringify(payload)
         })
