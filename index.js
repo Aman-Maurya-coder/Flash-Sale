@@ -1,5 +1,6 @@
 import express from "express"
 import { Pool } from "pg";
+import { rateLimiter } from "./middleware/rateLimiter.js"
 
 const PORT = 3000;
 
@@ -27,7 +28,7 @@ app.get("/health", async (req, res) => {
     }
 })
 
-app.post("/purchase", async (req, res) => {
+app.post("/purchase", rateLimiter, async (req, res) => {
     const idempotency_key = req.headers["idempotency-key"];
     if(!idempotency_key){
         res.status(400).send({"message": "Bad Request"});

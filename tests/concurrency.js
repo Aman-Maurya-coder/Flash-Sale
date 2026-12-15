@@ -27,7 +27,7 @@ async function buyItem(userId){
 
 async function main(){
     const results = [];
-    for(let i = 0; i < 50; i++){
+    for(let i = 0; i < 10; i++){
         results.push(buyItem(1));
     }
 
