@@ -1,9 +1,10 @@
 import express from "express"
 import { Pool } from "pg";
 import { rateLimiter } from "./middleware/rateLimiter.js"
-import { DECREMENT_STOCK_LUA, valkey } from "./valkey.js";
+import { DECREMENT_STOCK_LUA, RESERVE_AND_QUEUE_ORDER_LUA, valkey } from "./valkey.js";
 
 const PORT = 3000;
+const IDEMPOTENCY_KEY_TTL = 3600;
 
 const app = express()
 const pool = new Pool({
@@ -37,7 +38,25 @@ app.post("/purchase", rateLimiter, async (req, res) => {
     const {user, item} = req.body;
 
     const stockKey = `stock:${item}`;
-    const result = await valkey.eval(DECREMENT_STOCK_LUA, 1, stockKey);
+    const idemKey = `idem:${idempotency_key}`
+    const ordersKey = `orders:stream`
+    // valkey.eval(script, numberOfKeys, key1, key2, ..., arg1, arg2, ...)
+    // const result = await valkey.eval(DECREMENT_STOCK_LUA, 1, stockKey);
+    const result = await valkey.eval(
+        RESERVE_AND_QUEUE_ORDER_LUA,
+        3,
+        stockKey,
+        idemKey,
+        ordersKey,
+        user,
+        item,
+        idempotency_key,
+        IDEMPOTENCY_KEY_TTL
+    );
+    console.log(result);
+    if(result === -2){
+        return res.status(200).send({"message": "Purchase successful"});
+    }
     if(result === -1){
         return res.status(404).send({"message": "Item not found"});
     } 
