@@ -79,3 +79,22 @@
 * **Goodput Doubled Under Stress:** On the 1,000-request stress test, successful `201` orders doubled from **62 → 126** (~16.7 → ~36.1 orders/s) because Valkey rejected excess traffic in memory.
 * **Remaining Bottleneck:** The 500 *winning* requests that pass the Lua script still execute synchronous Postgres transactions against the same hot row, exhausting the 10-connection `pg.Pool` and triggering `2000 ms` pool timeouts (`81` HTTP `500`s) and `3000 ms` client aborts.
 * **Next Optimization:** Decouple stock reservation from DB persistence using a write-back queue (Valkey Streams/Lists + background worker) returning `202 Accepted`.
+
+## Phase 4: Asynchronous Write-Back (Valkey Streams + Background Worker)
+
+**Architecture:** `POST /purchase` atomically decrements stock and appends to `orders:stream` via a Valkey Lua script, returning `202 Accepted` immediately. A decoupled `worker.js` process consumes the stream via `XREADGROUP`, persists orders to PostgreSQL (`db.js`), and acknowledges processed entries with `XACK`.
+
+### Results
+
+| Load Tool | Concurrency / Total | Wall Clock | Throughput | p50 | p99 | Max | Outcomes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `benchmark.js` (`Promise.all`) | 500 / 500 (Run 1) | 3,031 ms | 165.0 req/s | 2,776 ms | 3,030 ms | 3,031 ms | 500 × `202` |
+| `benchmark.js` (`Promise.all`) | 500 / 500 (Run 2) | 2,615 ms | 191.2 req/s | 2,479 ms | 2,613 ms | 2,614 ms | 500 × `202` |
+| `benchmark.js` (`Promise.all`) | 1,000 / 1,000 (Run 1) | 4,931 ms | 202.8 req/s | 4,636 ms | 4,918 ms | 4,931 ms | 500 × `202`, 500 × `409` |
+| `benchmark.js` (`Promise.all`) | 1,000 / 1,000 (Run 2) | 5,254 ms | 190.3 req/s | 4,777 ms | 5,251 ms | 5,254 ms | 500 × `202`, 500 × `409` |
+| `autocannon` (100 keep-alive) | 100 / 1,000 | **3,090 ms** | **333–400 req/s** | **237 ms** | **423 ms** | **434 ms** | 1,000 × `202` |
+
+### Key Takeaways
+- **Client-side bottleneck exposed:** Switching from raw `Promise.all` bursts (`benchmark.js`) to persistent HTTP keep-alive connections (`autocannon`) cut p50 latency by **19.5×** (4,636 ms → 237 ms) and max latency by **11.3×** (4,931 ms → 434 ms).
+- **Consistency verified:** Across all runs, `orders` row count matched accepted `202` responses, `items.quantity` decremented cleanly with zero overselling, and `XPENDING orders:stream order_workers` drained to `0`.
+- **Remaining ceiling:** Throughput plateaus around ~400 req/s locally due to Windows Docker Desktop's localhost-to-WSL2 network bridge and single-process Node execution.
