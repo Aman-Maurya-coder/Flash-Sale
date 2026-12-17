@@ -2,7 +2,7 @@ import { Redis } from "ioredis";
 
 const valkey = new Redis();
 
-valkey.on("connect", () => {
+valkey.on("ready", () => {
     console.log("Redis connected at port 6379");
 })
 
@@ -23,7 +23,7 @@ local stock = tonumber(redis.call("GET", KEYS[1]))
 if not stock then return -1 end
 if stock <= 0 then return 0 end
 redis.call("DECR", KEYS[1])
-redis.call("XADD", KEYS[3], "*", "user_id", ARGV[1], "item_id", ARGV[2], "idempotency_key", ARGV[3])
+redis.call("XADD", KEYS[3], "*", "user_id", ARGV[1], "item", ARGV[2], "idempotency_key", ARGV[3])
 redis.call("SET", KEYS[2], "1", "EX", ARGV[4])
 return 1`
 

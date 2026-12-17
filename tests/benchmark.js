@@ -19,16 +19,16 @@ async function buyItems(user){
                 "idempotency-key": idempotent_key
             },
             body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(3000),
+            signal: AbortSignal.timeout(10000),
         })
         const end = performance.now();
         const data = await response.json();
     
         // console.log(data);
         return {"status": response.status, "duration":end - start, "message": data.message };
-    } catch (error) {
+    } catch (err) {
         // console.error(error);
-        return { status: "ERR", duration: performance.now() - start }
+        return { status: "ERR", duration: performance.now() - start, message: err.cause?.code || err.code || err.message, }
     }
 }
 
