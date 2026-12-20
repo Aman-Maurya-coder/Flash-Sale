@@ -1,4 +1,4 @@
-import { purchase } from "./db.js"
+import { purchase, quitDb } from "./db.js"
 import {valkey} from "./valkey.js";
 
 const STREAM_KEY = "orders:stream";
@@ -16,9 +16,20 @@ try {
     }
 }
 
+async function shutdown(){
+    isRunning = false;
+    console.log("Shutdown start");
+}
+
+process.on("SIGINT", shutdown)
+
+process.on("SIGTERM", shutdown)
+
 let pel_start_id = "0-0";
 
-while (true){
+let isRunning = true;
+
+while (isRunning){
     try {
         const order = await valkey.xreadgroup("GROUP", CONSUMER_GROUP, CONSUMER_WORKER, "COUNT", 10, "BLOCK", 5000, "STREAMS", STREAM_KEY, ">");
         if(order) {
@@ -39,6 +50,10 @@ while (true){
                     console.log(error);
                 }
             }
+        }
+
+        if(!isRunning){
+            break;
         }
         
         const pel_orders = await valkey.xautoclaim(STREAM_KEY, CONSUMER_GROUP, CONSUMER_WORKER, MIN_IDLE_MS, pel_start_id, "COUNT", 10);
@@ -73,6 +88,12 @@ while (true){
         console.error(err);
     }
 }
+
+// calling valkey.quit(), quitDb(), and process.exit(0) inside shutdown() pulls the plug immediately—while the while loop is still halfway through a purchase() or xack()
+// Calling them after while loop ensure the completion of while loop after isRunning becomes false;
+await valkey.quit();
+await quitDb();
+process.exit(0);
 
 
 function parseFields(fields) {

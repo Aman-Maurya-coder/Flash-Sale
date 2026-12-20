@@ -48,5 +48,9 @@ async function purchase(user_id, item, idempotency_key){
     }
 }
 
+async function quitDb(){
+    await pool.end();
+}
 
-export {pool, purchase};
+
+export {pool, purchase, quitDb};
