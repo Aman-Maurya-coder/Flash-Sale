@@ -48,9 +48,97 @@ async function purchase(user_id, item, idempotency_key){
     }
 }
 
+
+async function purchaseBatch(orders) {
+    if (!orders || orders.length === 0) {
+        return { insertedCount: 0 };
+    }
+
+    const client = await pool.connect();
+
+    try {
+        await client.query("BEGIN");
+
+        // 1. Lock all involved item rows in deterministic order (ORDER BY id)
+        //    so concurrent workers processing overlapping items never deadlock.
+        const uniqueItemNames = [...new Set(orders.map((o) => o.item))];
+        const itemsRes = await client.query(
+            `SELECT id, item, quantity
+            FROM items
+            WHERE item = ANY($1::text[])
+            ORDER BY id ASC
+            FOR UPDATE`,
+            [uniqueItemNames]
+        );
+
+        const itemMap = new Map(itemsRes.rows.map((row) => [row.item, row]));
+
+        // If any item in the batch doesn't exist, abort so worker falls back sequentially
+        for (const item of uniqueItemNames) {
+            if (!itemMap.has(item)) {
+                const err = new Error(`Invalid item: ${item}`);
+                err.code = "INVALID_ITEM";
+                throw err;
+            }
+        }
+
+        // 2. Build parallel arrays for UNNEST bulk insert
+        const userIds = [];
+        const itemIds = [];
+        const keys = [];
+        const statuses = [];
+
+        for (const o of orders) {
+            userIds.push(Number(o.user_id));
+            itemIds.push(itemMap.get(o.item).id);
+            keys.push(o.idempotency_key);
+            statuses.push("confirmed");
+        }
+
+        // 3. Bulk insert, silently skipping duplicate idempotency keys
+        const insertRes = await client.query(
+            `INSERT INTO orders (user_id, item_id, idempotency_key, status)
+            SELECT *
+            FROM UNNEST($1::int[], $2::int[], $3::text[], $4::text[])
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING item_id`,
+            [userIds, itemIds, keys, statuses]
+        );
+
+        // 4. Count how many NEW orders were actually inserted per item_id
+        const deductByItemId = new Map();
+        for (const row of insertRes.rows) {
+            deductByItemId.set(row.item_id, (deductByItemId.get(row.item_id) || 0) + 1);
+        }
+
+        // 5. Decrement stock for each affected item
+        //    (Relies on your CHECK (quantity >= 0) constraint to throw 23514 if oversold)
+        if (deductByItemId.size > 0) {
+            const updateItemIds = [...deductByItemId.keys()];
+            const updateCounts = [...deductByItemId.values()];
+
+            await client.query(
+                `UPDATE items AS i
+                SET quantity = i.quantity - u.qty
+                FROM UNNEST($1::int[], $2::int[]) AS u(id, qty)
+                WHERE i.id = u.id`,
+                [updateItemIds, updateCounts]
+            );
+        }
+
+        await client.query("COMMIT");
+        return { insertedCount: insertRes.rowCount };
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
 async function quitDb(){
     await pool.end();
 }
 
 
-export {pool, purchase, quitDb};
+export {pool, purchase, purchaseBatch, quitDb};

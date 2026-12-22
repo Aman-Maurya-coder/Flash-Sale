@@ -98,3 +98,38 @@
 - **Client-side bottleneck exposed:** Switching from raw `Promise.all` bursts (`benchmark.js`) to persistent HTTP keep-alive connections (`autocannon`) cut p50 latency by **19.5×** (4,636 ms → 237 ms) and max latency by **11.3×** (4,931 ms → 434 ms).
 - **Consistency verified:** Across all runs, `orders` row count matched accepted `202` responses, `items.quantity` decremented cleanly with zero overselling, and `XPENDING orders:stream order_workers` drained to `0`.
 - **Remaining ceiling:** Throughput plateaus around ~400 req/s locally due to Windows Docker Desktop's localhost-to-WSL2 network bridge and single-process Node execution.
+
+## Phase 6: Horizontal Scaling & Batch Processing (`feat/horizontal-scaling`)
+
+### Changes Implemented
+- **Atomic Batch DB Writes (`db.js`):** Added `purchaseBatch(orders)` using PostgreSQL `UNNEST` with `ON CONFLICT DO NOTHING` for bulk inserts and `SELECT ... FOR UPDATE` with deterministic `ORDER BY id` to prevent deadlocks.
+- **Batched Stream Consumer (`worker.js`):** Updated `XREADGROUP` to consume configurable batches (`BATCH_SIZE`, default `100`), bulk-acknowledge with `XACK ...messageIds`, and fall back to `processSequentially(messages)` on permanent data errors (`23503`, `23514`, `22P02`, `INVALID_ITEM`) to fast-track poison pills to `orders:dlq`.
+- **Transient Backoff:** Added 1-second backoff (`sleep(1000)`) and single-line error logging (`getErrorReason`) for transient DB outages (`ECONNREFUSED` / `AggregateError`), while keeping sequential `XAUTOCLAIM` (`MIN_IDLE_MS = 5000`, `MAX_RETRIES = 3`) for crash recovery.
+- **Automated Worker Benchmark (`bench.ps1`):** Pre-spawns workers on an empty stream to avoid startup skew, pipeline-fills `orders:stream` directly, and verifies Postgres `drain_sec`, `XPENDING`, `orders:dlq`, and `XINFO CONSUMERS` (`ActiveWorkers`).
+
+### 1,000-Order Batch-Size Progression (Single Worker, Hot SKU: `cup`)
+
+| Test Mode | Workers | `BATCH_SIZE` | Transactions | `drain_sec` | ~Orders/sec | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| Live HTTP (`autocannon`) | 1 | `10` | 100 | `3.004s` | ~333/s | Queue-limited by API ingestion (~3.09s) |
+| Pre-filled Backlog | 1 | `10` | 100 | `1.162s` | ~861/s | Baseline batched worker throughput |
+| Pre-filled Backlog | 1 | `50` | 20 | `0.475s` | ~2,105/s | ~2.4x speedup from 5x fewer commits/fsyncs |
+| Pre-filled Backlog | 1 | `100` | 10 | `0.274s` | ~3,650/s* | ~4.2x faster than `COUNT 10` |
+
+*\*`drain_sec` is measured via `MAX(created_at) - MIN(created_at)` in Postgres, which stamps transaction start time (`NOW()`) and omits the final batch's execution duration (~30 ms at `COUNT 100`).*
+
+### 10,000-Order Scaling Matrix (`bench.ps1`, Single Hot SKU: `cup`)
+
+| Config | Orders | `DrainSec` | `FillPlusDrain` | `OrdersPerSec` | `ActiveWorkers` | `Pending` | `DLQ` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `1w / COUNT 100` | 10,000 | `2.812s` | `3.443s` | `3,556/s` | `1/1` | `0` | `0` |
+| `2w / COUNT 100` | 10,000 | `1.980s` | `2.730s` | `5,051/s` | `2/2` | `0` | `0` |
+| `1w / COUNT 250` | 10,000 | `1.615s` | `2.475s` | `6,192/s` | `1/1` | `0` | `0` |
+| `2w / COUNT 250` | 10,000 | `1.670s` | `2.272s` | `5,988/s` | `2/2` | `0` | `0` |
+
+### Key Findings & Architectural Trade-offs
+1. **Batching beats worker count on a single hot SKU:** Increasing `BATCH_SIZE` from `10` to `250` boosted single-worker throughput by **~7.2x** (~861/s → 6,192/s) by amortizing Valkey round-trips, `BEGIN`/`COMMIT`, and WAL `fsync` overhead.
+2. **Why 2 workers helped at `COUNT 100` (+42%):** At 100 smaller batches, each worker spends enough time outside Postgres (`XREADGROUP`, JS parsing, `XACK`, `XAUTOCLAIM`) that a second worker overlaps its DB transaction during those gaps (`3,556/s` → `5,051/s`).
+3. **Hot-row serialization ceiling at `COUNT 250` (0% gain):** At 40 larger batches, one worker saturates the single `cup` row's `SELECT ... FOR UPDATE` lock almost continuously. Adding a second worker yields no speedup (`1.615s` vs. `1.670s`) due to lock-wait serialization.
+4. **Why not shard inventory rows yet:** Scaling a single hot SKU past ~6,200/s requires sharded/striped inventory buckets (`item_inventory(item, bucket_id, quantity)`). Since the Express API currently ingests at ~333 req/s (nearly 18x slower than one `COUNT 250` worker), sharding adds bucket-exhaustion complexity without solving an active bottleneck. Multiple workers remain valuable for **high availability** and **multi-SKU parallelism**.
+5. **Fault tolerance verified:** Confirmed 100% consistency on 1,000-order `autocannon` runs (`202`s → Postgres rows, `XPENDING = 0`), poison-pill isolation to `orders:dlq`, and clean 1s transient backoff when Postgres is stopped.

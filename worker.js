@@ -1,4 +1,4 @@
-import { purchase, quitDb } from "./db.js"
+import { purchase, purchaseBatch, quitDb } from "./db.js"
 import {valkey} from "./valkey.js";
 
 const STREAM_KEY = "orders:stream";
@@ -6,6 +6,17 @@ const CONSUMER_WORKER = `worker-${process.pid}`;
 const CONSUMER_GROUP = "order-workers";
 const MIN_IDLE_MS = 5000;
 const MAX_RETRIES = 3;
+const BATCH_SIZE = Number(process.env.BATCH_SIZE) || 100;
+const DATA_ERROR_CODES = [
+    "23503",
+    "23514", 
+    "22P02", 
+    "INVALID_ITEM"
+]
+
+let processedCount = 0;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 try {
     await valkey.xgroup("CREATE", STREAM_KEY, CONSUMER_GROUP, "0", 'MKSTREAM');
@@ -15,6 +26,8 @@ try {
         throw err;
     }
 }
+
+let isRunning = true;
 
 async function shutdown(){
     isRunning = false;
@@ -27,65 +40,67 @@ process.on("SIGTERM", shutdown)
 
 let pel_start_id = "0-0";
 
-let isRunning = true;
-
-while (isRunning){
+while(isRunning){
+    let messages;
     try {
-        const order = await valkey.xreadgroup("GROUP", CONSUMER_GROUP, CONSUMER_WORKER, "COUNT", 10, "BLOCK", 5000, "STREAMS", STREAM_KEY, ">");
-        if(order) {
+        const orders = await valkey.xreadgroup("GROUP", CONSUMER_GROUP, CONSUMER_WORKER, "COUNT", BATCH_SIZE, "BLOCK", 5000, "STREAMS", STREAM_KEY, ">");
+        if (orders) {
+            [[ ,messages]] = orders;
 
-            const [[, messages]] = order;
-    
-            for(const [messageId, fields] of messages){
-                try {
-                    const {user_id, item, idempotency_key } = parseFields(fields);
-        
-                    const purchased_order = await purchase(user_id, item, idempotency_key);
-        
-                    if(!["CREATED", "DUPLICATE"].includes(purchased_order.status)){
-                        console.warn(purchased_order.status);
-                    }
-                    await valkey.xack(STREAM_KEY, CONSUMER_GROUP, messageId);
-                } catch (error) {
-                    console.log(error);
-                }
+            const messageIds = [];
+            const parsedOrders = [];
+
+            for (const [messageId, fields] of messages) {
+                messageIds.push(messageId);
+                parsedOrders.push(parseFields(fields));
             }
-        }
 
-        if(!isRunning){
-            break;
+            await purchaseBatch(parsedOrders);
+            await valkey.xack(STREAM_KEY, CONSUMER_GROUP, ...messageIds)
+            processedCount += messages.length;
+            console.log(`[${CONSUMER_WORKER}] batch=${messages.length} total=${processedCount}`);
         }
         
-        const pel_orders = await valkey.xautoclaim(STREAM_KEY, CONSUMER_GROUP, CONSUMER_WORKER, MIN_IDLE_MS, pel_start_id, "COUNT", 10);
-        pel_start_id = pel_orders[0];
-        const pending_messages = pel_orders[1];
-        
-        for(const [message_id, fields] of pending_messages){
-            const {user_id, item, idempotency_key} = parseFields(fields);
-            let delivery_count = 0;
-            try {
-                const pending_message_info = await valkey.xpending(STREAM_KEY, CONSUMER_GROUP, message_id, message_id, 1);
-                delivery_count = pending_message_info[0][3];
-                if (delivery_count > MAX_RETRIES) {
-                    await sendToDlq(message_id, user_id, item, idempotency_key, "max retries exceeded (worker crash)");
-                    continue;
-                }
-                const pending_message_purchase_response = await purchase(user_id, item, idempotency_key);
-                if(!["CREATED", "DUPLICATE"].includes(pending_message_purchase_response.status)){
-                    console.warn(pending_message_purchase_response.status);
-                }
-                await valkey.xack(STREAM_KEY, CONSUMER_GROUP, message_id);
-            } catch (err) {
-                console.error(err);
-                if (delivery_count >= MAX_RETRIES) {
-                    const reason = err.message || err.code || err.errors?.[0]?.code || "unknown error";
-                    await sendToDlq(message_id, user_id, item, idempotency_key, reason);
-                }
-            }
-        }
-
     } catch (err) {
-        console.error(err);
+        if(DATA_ERROR_CODES.includes(err.code)){
+            await processSequentially(messages);
+        } else {
+            console.error(`[BATCH] Transient DB error: ${getErrorReason(err)}. Backing off 1s...`);
+            await sleep(1000);
+            continue;
+        }
+    }
+        
+    if(!isRunning){
+        break;
+    }
+
+    const pel_orders = await valkey.xautoclaim(STREAM_KEY, CONSUMER_GROUP, CONSUMER_WORKER, MIN_IDLE_MS, pel_start_id, "COUNT", BATCH_SIZE);
+    pel_start_id = pel_orders[0];
+    const pending_messages = pel_orders[1];
+    
+    for(const [message_id, fields] of pending_messages){
+        const {user_id, item, idempotency_key} = parseFields(fields);
+        let delivery_count = 0;
+        try {
+            const pending_message_info = await valkey.xpending(STREAM_KEY, CONSUMER_GROUP, message_id, message_id, 1);
+            delivery_count = pending_message_info[0][3];
+            if (delivery_count > MAX_RETRIES) {
+                await sendToDlq(message_id, user_id, item, idempotency_key, "max retries exceeded (worker crash)");
+                continue;
+            }
+            const pending_message_purchase_response = await purchase(user_id, item, idempotency_key);
+            if(!["CREATED", "DUPLICATE"].includes(pending_message_purchase_response.status)){
+                console.warn(pending_message_purchase_response.status);
+            }
+            await valkey.xack(STREAM_KEY, CONSUMER_GROUP, message_id);
+        } catch (err) {
+            const reason = getErrorReason(err);
+            console.error(`[PEL] ${message_id} attempt ${delivery_count}/${MAX_RETRIES}: ${reason}`);
+            if (delivery_count >= MAX_RETRIES) {
+                await sendToDlq(message_id, user_id, item, idempotency_key, reason);
+            }
+        }
     }
 }
 
@@ -116,4 +131,32 @@ async function sendToDlq(original_id, user_id, item, idempotency_key, reason) {
         "reason", reason
     );
     await valkey.xack(STREAM_KEY, CONSUMER_GROUP, original_id);
+}
+
+
+async function processSequentially(messages){
+    try {
+        for(const [messageId, fields] of messages){
+            const {user_id, item, idempotency_key } = parseFields(fields);
+            try {
+                const purchased_order = await purchase(user_id, item, idempotency_key);
+    
+                if(!["CREATED", "DUPLICATE"].includes(purchased_order.status)){
+                    console.warn(purchased_order.status);
+                }
+                await valkey.xack(STREAM_KEY, CONSUMER_GROUP, messageId);
+            } catch (error) {
+                if(DATA_ERROR_CODES.includes(error.code)){
+                    await sendToDlq(messageId, user_id, item, idempotency_key, getErrorReason(error))
+                }
+                console.log(`${messageId}: ${getErrorReason(error)}`);
+            }
+        }
+    } catch (err) {
+        console.error(err);
+    }
+}
+
+function getErrorReason(err) {
+    return err.message || err.code || err.errors?.[0]?.code || "unknown error";
 }
