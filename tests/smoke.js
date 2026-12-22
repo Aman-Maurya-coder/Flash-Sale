@@ -3,7 +3,7 @@ import crypto from "crypto";
 async function buyItem(){
     const url = "http://localhost:3000/purchase"
     const payload = {
-        "user": 12354,
+        "user": 1,
         "item": "cup"
     }
     const idempotencyKey = crypto.randomUUID();

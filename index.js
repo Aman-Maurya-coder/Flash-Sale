@@ -1,10 +1,9 @@
 import express from "express"
 import { pool } from "./db.js";
 import { rateLimiter } from "./middleware/rateLimiter.js"
-import { DECREMENT_STOCK_LUA, RESERVE_AND_QUEUE_ORDER_LUA, valkey } from "./valkey.js";
+import { DECREMENT_STOCK_LUA, RESERVE_AND_QUEUE_ORDER_LUA, valkey, IDEMPOTENCY_KEY_TTL } from "./valkey.js";
 
 const PORT = 3000;
-const IDEMPOTENCY_KEY_TTL = 3600;
 
 const app = express();
 
@@ -34,7 +33,7 @@ app.post("/purchase", async (req, res) => {
     const {user, item} = req.body;
 
     const stockKey = `stock:${item}`;
-    const idemKey = `idem:${idempotency_key}`
+    const idemKey = `idempotency:${idempotency_key}`
     const ordersKey = `orders:stream`
     // valkey.eval(script, numberOfKeys, key1, key2, ..., arg1, arg2, ...)
     // const result = await valkey.eval(DECREMENT_STOCK_LUA, 1, stockKey);
@@ -61,6 +60,27 @@ app.post("/purchase", async (req, res) => {
     }
     
     return res.status(202).send({"message": "Order accepted and queued"});
+})
+
+app.get("/orders/:idempotency_key", async (req, res) => {
+    const idempotency_key = req.params.idempotency_key;
+
+    const cache_status = await valkey.get(`idempotency:${idempotency_key}`);
+    if(cache_status === "PENDING"){
+        return res.status(200).send({"message": "Pending"});
+    }
+
+    if(cache_status?.startsWith("FAILED")){
+        return res.status(200).send({"message": `Failed: ${cache_status.slice("FAILED:".length)}`});
+    }
+
+    const db_status = await pool.query("SELECT id, status, created_at from orders where idempotency_key=$1", [idempotency_key]);
+
+    if(db_status.rowCount === 0){
+        return res.status(404).send({"message": "Item not found"});
+    }
+
+    return res.status(200).send({"message": db_status.rows[0]});
 })
 
 

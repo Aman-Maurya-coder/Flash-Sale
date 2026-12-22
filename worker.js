@@ -1,5 +1,5 @@
 import { purchase, purchaseBatch, quitDb } from "./db.js"
-import {valkey} from "./valkey.js";
+import {valkey, IDEMPOTENCY_KEY_TTL} from "./valkey.js";
 
 const STREAM_KEY = "orders:stream";
 const CONSUMER_WORKER = `worker-${process.pid}`;
@@ -13,6 +13,7 @@ const DATA_ERROR_CODES = [
     "22P02", 
     "INVALID_ITEM"
 ]
+
 
 let processedCount = 0;
 
@@ -56,6 +57,18 @@ while(isRunning){
             }
 
             await purchaseBatch(parsedOrders);
+            
+            
+            const pipeline = valkey.pipeline();
+            for(const order of parsedOrders){
+                pipeline.set(`idempotency:${order.idempotency_key}`, "CONFIRMED", "EX", IDEMPOTENCY_KEY_TTL);
+            }
+            const update_result = await pipeline.exec();
+            const failed = update_result.find(([err]) => err);
+            if(failed){
+                throw failed[0];
+            }
+            
             await valkey.xack(STREAM_KEY, CONSUMER_GROUP, ...messageIds)
             processedCount += messages.length;
             console.log(`[${CONSUMER_WORKER}] batch=${messages.length} total=${processedCount}`);
@@ -92,7 +105,11 @@ while(isRunning){
             const pending_message_purchase_response = await purchase(user_id, item, idempotency_key);
             if(!["CREATED", "DUPLICATE"].includes(pending_message_purchase_response.status)){
                 console.warn(pending_message_purchase_response.status);
+                await updateIdempotencyKey(idempotency_key, `FAILED:${pending_message_purchase_response.status}`);
+            } else{
+                await updateIdempotencyKey(idempotency_key, "CONFIRMED");
             }
+            
             await valkey.xack(STREAM_KEY, CONSUMER_GROUP, message_id);
         } catch (err) {
             const reason = getErrorReason(err);
@@ -130,6 +147,7 @@ async function sendToDlq(original_id, user_id, item, idempotency_key, reason) {
         "failed_by", CONSUMER_WORKER,
         "reason", reason
     );
+    await updateIdempotencyKey(idempotency_key, `FAILED:${reason}`);
     await valkey.xack(STREAM_KEY, CONSUMER_GROUP, original_id);
 }
 
@@ -143,6 +161,9 @@ async function processSequentially(messages){
     
                 if(!["CREATED", "DUPLICATE"].includes(purchased_order.status)){
                     console.warn(purchased_order.status);
+                    await updateIdempotencyKey(idempotency_key, `FAILED:${purchased_order.status}`);
+                } else{
+                    await updateIdempotencyKey(idempotency_key, "CONFIRMED");
                 }
                 await valkey.xack(STREAM_KEY, CONSUMER_GROUP, messageId);
             } catch (error) {
@@ -159,4 +180,8 @@ async function processSequentially(messages){
 
 function getErrorReason(err) {
     return err.message || err.code || err.errors?.[0]?.code || "unknown error";
+}
+
+async function updateIdempotencyKey(key, value) {
+    await valkey.set(`idempotency:${key}`, value, "EX", IDEMPOTENCY_KEY_TTL);
 }
