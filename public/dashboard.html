@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Flash-Sale Engine — Live Telemetry</title>
+        <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"></script>
+        <style>
+            * {
+                box-sizing: border-box;
+                margin: 0;
+                padding: 0;
+            }
+            body {
+                background: #0d1117;
+                color: #e6edf3;
+                font-family:
+                    system-ui,
+                    -apple-system,
+                    sans-serif;
+                padding: 24px;
+            }
+            .header {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-bottom: 20px;
+                flex-wrap: wrap;
+                gap: 12px;
+            }
+            .header h1 {
+                font-size: 1.35rem;
+                font-weight: 700;
+            }
+            .controls {
+                display: flex;
+                gap: 10px;
+            }
+            button {
+                border: none;
+                border-radius: 6px;
+                padding: 10px 16px;
+                font-weight: 600;
+                font-size: 0.9rem;
+                cursor: pointer;
+                transition: opacity 0.15s;
+            }
+            button:disabled {
+                opacity: 0.5;
+                cursor: not-allowed;
+            }
+            .btn-burst {
+                background: #238636;
+                color: #fff;
+            }
+            .btn-poison {
+                background: #da3633;
+                color: #fff;
+            }
+            .grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+                gap: 14px;
+                margin-bottom: 20px;
+            }
+            .card {
+                background: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 8px;
+                padding: 16px;
+            }
+            .card-label {
+                font-size: 0.78rem;
+                color: #8b949e;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+            }
+            .card-value {
+                font-size: 1.8rem;
+                font-weight: 700;
+                margin-top: 6px;
+                font-variant-numeric: tabular-nums;
+            }
+            .lag-color {
+                color: #58a6ff;
+            }
+            .pending-color {
+                color: #d29922;
+            }
+            .card { transition: border-color 0.3s, box-shadow 0.3s; }
+            .card.flash { border-color: #f85149; box-shadow: 0 0 12px rgba(248, 81, 73, 0.5); }
+            .dlq-color {
+                color: #f85149;
+            }
+            .ok-color {
+                color: #3fb950;
+            }
+            .chart-box {
+                background: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 8px;
+                padding: 18px;
+                height: 360px;
+            }
+            #status {
+                margin-top: 10px;
+                font-size: 0.85rem;
+                color: #8b949e;
+                min-height: 1.2em;
+            }
+        </style>
+    </head>
+    <body>
+        <div class="header">
+            <h1>⚡ Flash-Sale Engine — Live Stream Telemetry</h1>
+            <div class="controls">
+                <button id="burstBtn" class="btn-burst">
+                    Fire 25,000-Order Burst
+                </button>
+                <button id="poisonBtn" class="btn-poison">
+                    Send Poison Pill (FK Error)
+                </button>
+            </div>
+        </div>
+
+        <div class="grid">
+            <div class="card">
+                <div class="card-label">Stream Lag</div>
+                <div id="kpiLag" class="card-value lag-color">0</div>
+            </div>
+            <div class="card">
+                <div class="card-label">Pending (PEL)</div>
+                <div id="kpiPending" class="card-value pending-color">0</div>
+            </div>
+            <div class="card">
+                <div class="card-label">Active Workers</div>
+                <div id="kpiWorkers" class="card-value ok-color">0</div>
+            </div>
+            <div class="card">
+                <div class="card-label">DLQ Depth</div>
+                <div id="kpiDlq" class="card-value dlq-color">0</div>
+            </div>
+            <div class="card">
+                <div class="card-label">Throughput (orders/s)</div>
+                <div id="kpiRate" class="card-value ok-color">0</div>
+            </div>
+        </div>
+
+        <div class="chart-box">
+            <canvas id="lagChart"></canvas>
+        </div>
+        <div id="status">Polling /metrics every 150ms...</div>
+
+        <script>
+            const MAX_POINTS = 35;
+            const labels = Array(MAX_POINTS).fill("");
+            const lagData = Array(MAX_POINTS).fill(0);
+            const rateData = Array(MAX_POINTS).fill(0);
+
+            let prevProcessed = null;
+            let prevTime = null;
+            let smoothRate = 0;
+            let prevDlq = 0;
+
+            const chart = new Chart(document.getElementById("lagChart"), {
+                type: "line",
+                data: {
+                    labels,
+                    datasets: [
+                        {
+                            label: "Stream Lag (Unprocessed)",
+                            data: lagData,
+                            yAxisID: "y",
+                            borderColor: "#58a6ff",
+                            backgroundColor: "rgba(88, 166, 255, 0.12)",
+                            fill: true,
+                            tension: 0.25,
+                            pointRadius: 0,
+                            borderWidth: 2,
+                        },
+                        {
+                            label: "Drain Throughput (orders/s)",
+                            data: rateData,
+                            yAxisID: "y1",
+                            borderColor: "#3fb950",
+                            backgroundColor: "rgba(63, 185, 80, 0.08)",
+                            fill: false,
+                            tension: 0.25,
+                            pointRadius: 0,
+                            borderWidth: 2,
+                        },
+                    ],
+                },
+                options: {
+                    animation: false,
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        x: { display: false },
+                        y: {
+                            type: "linear",
+                            position: "left",
+                            min: 0,
+                            max: 26000,
+                            grid: { color: "rgba(139, 148, 158, 0.15)" },
+                            ticks: { color: "#58a6ff" },
+                        },
+                        y1: {
+                            type: "linear",
+                            position: "right",
+                            min: 0,
+                            max: 8000,
+                            grid: { drawOnChartArea: false },
+                            ticks: { color: "#3fb950" },
+                        },
+                    },
+                    plugins: {
+                        legend: { labels: { color: "#e6edf3" } },
+                    },
+                },
+            });
+
+            async function pollMetrics() {
+                try {
+                    const res = await fetch("/metrics");
+                    const data = await res.json();
+
+                    const payload = data.message || {};
+                    const v = payload.valkey || {};
+                    const cg = v.consumer_group || {};
+
+                    const streamLen = Number(v.stream_length ?? 0);
+                    const lag = Number(cg.lag ?? 0);
+                    const pending = Number(cg.pending ?? 0);
+                    const dlq = Number(v.dlq_length ?? 0);
+                    const workers = Array.isArray(v.workers)
+                        ? v.workers.length
+                        : Number(cg.consumers ?? 0);
+
+                    const processed = Math.max(0, streamLen - lag - pending);
+                    const now = performance.now();
+                    let instantRate = 0;
+
+                    if (prevProcessed !== null && prevTime !== null) {
+                        const dt = (now - prevTime) / 1000;
+                        const dOrders = Math.max(0, processed - prevProcessed);
+                        if (dt > 0) instantRate = dOrders / dt;
+                    }
+                    prevProcessed = processed;
+                    prevTime = now;
+
+                    // Light exponential smoothing so the green line isn't jagged
+                    smoothRate = Math.round(
+                        smoothRate * 0.4 + instantRate * 0.6,
+                    );
+
+                    document.getElementById("kpiLag").textContent =
+                        lag.toLocaleString();
+                    document.getElementById("kpiPending").textContent =
+                        pending.toLocaleString();
+                    document.getElementById("kpiWorkers").textContent = workers;
+                    document.getElementById("kpiDlq").textContent =
+                        dlq.toLocaleString();
+                    document.getElementById("kpiRate").textContent =
+                        smoothRate.toLocaleString();
+
+                    if (dlq > prevDlq) {
+                    const card = document.getElementById("kpiDlq").closest(".card");
+                    card.classList.add("flash");
+                    setTimeout(() => card.classList.remove("flash"), 400);
+                    }
+                    prevDlq = dlq;
+
+                    lagData.shift();
+                    lagData.push(lag);
+                    rateData.shift();
+                    rateData.push(smoothRate);
+                    chart.update("none");
+                } catch (err) {
+                    document.getElementById("status").textContent = "Metrics fetch error: " + err.message;
+                } finally {
+                    setTimeout(pollMetrics, 100);
+                }
+            }
+
+                pollMetrics();
+
+            document
+                .getElementById("burstBtn")
+                .addEventListener("click", async (e) => {
+                    const btn = e.target;
+                    btn.disabled = true;
+                    document.getElementById("status").textContent =
+                        "Queueing 25,000 orders into Valkey Stream...";
+                    try {
+                        const res = await fetch("/dev/burst", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ count: 25000, item: "cup" }),
+                        });
+                        const body = await res.json();
+                        document.getElementById("status").textContent =
+                            `Queued ${body.queued?.toLocaleString() ?? 0} orders.`;
+                    } finally {
+                        btn.disabled = false;
+                    }
+                });
+
+            document
+                .getElementById("poisonBtn")
+                .addEventListener("click", async () => {
+                    const key = "poison-" + Date.now();
+                    await fetch("/purchase", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json",
+                            "Idempotency-Key": key,
+                        },
+                        body: JSON.stringify({ user: 12345, item: "cup" }),
+                    });
+                    document.getElementById("status").textContent =
+                        `Sent poison pill (${key}) — watch DLQ Depth tick up.`;
+                });
+        </script>
+    </body>
+</html>
