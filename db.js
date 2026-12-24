@@ -136,9 +136,17 @@ async function purchaseBatch(orders) {
     }
 }
 
+function getPoolStats(){
+    return {
+        total_connections: pool.totalCount,
+        idle_connections: pool.idleCount,
+        waiting_requests: pool.waitingCount
+    };
+}
+
 async function quitDb(){
     await pool.end();
 }
 
 
-export {pool, purchase, purchaseBatch, quitDb};
+export {pool, purchase, purchaseBatch, getPoolStats, quitDb};

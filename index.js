@@ -1,7 +1,9 @@
 import express from "express"
-import { pool } from "./db.js";
+import { getPoolStats, pool } from "./db.js";
 import { rateLimiter } from "./middleware/rateLimiter.js"
 import { DECREMENT_STOCK_LUA, RESERVE_AND_QUEUE_ORDER_LUA, valkey, IDEMPOTENCY_KEY_TTL } from "./valkey.js";
+import { STREAMS, CONSUMER_GROUPS, KEYS } from "./keys.js"
+import { parseFields } from "./utils.js";
 
 const PORT = 3000;
 
@@ -32,9 +34,9 @@ app.post("/purchase", async (req, res) => {
     }
     const {user, item} = req.body;
 
-    const stockKey = `stock:${item}`;
-    const idemKey = `idempotency:${idempotency_key}`
-    const ordersKey = `orders:stream`
+    const stockKey = KEYS.stock(item);
+    const idemKey = KEYS.idempotency(idempotency_key)
+    const ordersKey = STREAMS.ORDERS
     // valkey.eval(script, numberOfKeys, key1, key2, ..., arg1, arg2, ...)
     // const result = await valkey.eval(DECREMENT_STOCK_LUA, 1, stockKey);
     const result = await valkey.eval(
@@ -65,7 +67,7 @@ app.post("/purchase", async (req, res) => {
 app.get("/orders/:idempotency_key", async (req, res) => {
     const idempotency_key = req.params.idempotency_key;
 
-    const cache_status = await valkey.get(`idempotency:${idempotency_key}`);
+    const cache_status = await valkey.get(KEYS.idempotency(idempotency_key));
     if(cache_status === "PENDING"){
         return res.status(200).send({"message": "Pending"});
     }
@@ -81,6 +83,48 @@ app.get("/orders/:idempotency_key", async (req, res) => {
     }
 
     return res.status(200).send({"message": db_status.rows[0]});
+})
+
+app.get("/metrics", async (req, res) => {
+    try {
+        const pool_metrics = getPoolStats();
+        const stream_metrics = await Promise.all([
+            valkey.xlen(STREAMS.ORDERS),
+            valkey.xlen(STREAMS.DLQ),
+            valkey.xinfo("GROUPS", STREAMS.ORDERS).catch(() => []),
+            valkey.xinfo("CONSUMERS", STREAMS.ORDERS, CONSUMER_GROUPS.ORDER_WORKERS).catch(() => [])
+        ])
+        const [stream_length, dlq_length, groups_info, workers_info] = stream_metrics;
+        let order_worker_data = {};
+
+        for(let i = 0; i < groups_info.length; i++){
+            if(groups_info[i][1] === CONSUMER_GROUPS.ORDER_WORKERS)
+                order_worker_data = parseFields(groups_info[i]);
+        }
+
+
+        const workers_data = workers_info.map(parseFields);
+
+        return res.status(200).send({"message" :{
+            "timestamp": Date.now(),
+            "postgres": pool_metrics,
+            "valkey": {
+                stream_length,
+                dlq_length,
+                "consumer_group": {
+                    "name": CONSUMER_GROUPS.ORDER_WORKERS,
+                    "consumers": order_worker_data["consumers"] ?? 0,
+                    "pending": order_worker_data["pending"] ?? 0,
+                    "lag": order_worker_data["lag"] ?? 0
+                },
+                "workers": workers_data
+            }
+        }});
+    } catch (err) {
+        console.error(err);
+        return res.status(500).send({"message": "something went wrong"});
+    }
+
 })
 
 

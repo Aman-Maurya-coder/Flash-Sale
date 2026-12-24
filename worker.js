@@ -1,9 +1,11 @@
 import { purchase, purchaseBatch, quitDb } from "./db.js"
-import {valkey, IDEMPOTENCY_KEY_TTL} from "./valkey.js";
+import { valkey, IDEMPOTENCY_KEY_TTL } from "./valkey.js";
+import { STREAMS, CONSUMER_GROUPS, KEYS } from "./keys.js"
+import { parseFields } from "./utils.js"
 
-const STREAM_KEY = "orders:stream";
+const STREAM_KEY = STREAMS.ORDERS;
 const CONSUMER_WORKER = `worker-${process.pid}`;
-const CONSUMER_GROUP = "order-workers";
+const CONSUMER_GROUP = CONSUMER_GROUPS.ORDER_WORKERS;
 const MIN_IDLE_MS = 5000;
 const MAX_RETRIES = 3;
 const BATCH_SIZE = Number(process.env.BATCH_SIZE) || 100;
@@ -61,7 +63,7 @@ while(isRunning){
             
             const pipeline = valkey.pipeline();
             for(const order of parsedOrders){
-                pipeline.set(`idempotency:${order.idempotency_key}`, "CONFIRMED", "EX", IDEMPOTENCY_KEY_TTL);
+                pipeline.set(KEYS.idempotency(order.idempotency_key), "CONFIRMED", "EX", IDEMPOTENCY_KEY_TTL);
             }
             const update_result = await pipeline.exec();
             const failed = update_result.find(([err]) => err);
@@ -114,31 +116,29 @@ while(isRunning){
         } catch (err) {
             const reason = getErrorReason(err);
             console.error(`[PEL] ${message_id} attempt ${delivery_count}/${MAX_RETRIES}: ${reason}`);
-            if (delivery_count >= MAX_RETRIES) {
-                await sendToDlq(message_id, user_id, item, idempotency_key, reason);
+            if (DATA_ERROR_CODES.includes(err.code)) {
+                const shouldRefund = err.code !== "INVALID_ITEM";
+                await sendToDlq(message_id, user_id, item, idempotency_key, getErrorReason(err), shouldRefund);
+            } else if (delivery_count >= MAX_RETRIES) {
+                await sendToDlq(message_id, user_id, item, idempotency_key, reason, false);
             }
+            // if (delivery_count >= MAX_RETRIES) {
+            // }
         }
     }
 }
 
 // calling valkey.quit(), quitDb(), and process.exit(0) inside shutdown() pulls the plug immediately—while the while loop is still halfway through a purchase() or xack()
 // Calling them after while loop ensure the completion of while loop after isRunning becomes false;
+await valkey.xgroup("DELCONSUMER", STREAM_KEY, CONSUMER_GROUP, CONSUMER_WORKER);
 await valkey.quit();
 await quitDb();
+console.log("Shutdown completed");
 process.exit(0);
 
-
-function parseFields(fields) {
-    const data = {};
-    for (let i = 0; i < fields.length; i += 2) {
-        data[fields[i]] = fields[i + 1];
-    }
-    return data;
-}
-
-async function sendToDlq(original_id, user_id, item, idempotency_key, reason) {
+async function sendToDlq(original_id, user_id, item, idempotency_key, reason, refund = false) {
     await valkey.xadd(
-        "orders:dlq", "*",
+        STREAMS.DLQ, "*",
         "user_id", user_id,
         "item", item,
         "idempotency_key", idempotency_key,
@@ -147,6 +147,9 @@ async function sendToDlq(original_id, user_id, item, idempotency_key, reason) {
         "failed_by", CONSUMER_WORKER,
         "reason", reason
     );
+    if(refund){
+        await valkey.incr(KEYS.stock(item));
+    }
     await updateIdempotencyKey(idempotency_key, `FAILED:${reason}`);
     await valkey.xack(STREAM_KEY, CONSUMER_GROUP, original_id);
 }
@@ -168,7 +171,8 @@ async function processSequentially(messages){
                 await valkey.xack(STREAM_KEY, CONSUMER_GROUP, messageId);
             } catch (error) {
                 if(DATA_ERROR_CODES.includes(error.code)){
-                    await sendToDlq(messageId, user_id, item, idempotency_key, getErrorReason(error))
+                    const shouldRefund = error.code !== "INVALID_ITEM";
+                    await sendToDlq(messageId, user_id, item, idempotency_key, getErrorReason(error), shouldRefund);
                 }
                 console.log(`${messageId}: ${getErrorReason(error)}`);
             }
@@ -183,5 +187,5 @@ function getErrorReason(err) {
 }
 
 async function updateIdempotencyKey(key, value) {
-    await valkey.set(`idempotency:${key}`, value, "EX", IDEMPOTENCY_KEY_TTL);
+    await valkey.set(KEYS.idempotency(key), value, "EX", IDEMPOTENCY_KEY_TTL);
 }
